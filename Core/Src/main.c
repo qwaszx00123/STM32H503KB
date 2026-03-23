@@ -41,11 +41,10 @@ typedef enum
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
 #define MRAM_RDID           0x9F
-#define MRAM_READ           0x03
+#define ADC_GET_ID          0x10
 #define MRAM_WREN           0x06
 #define MRAM_WRITE          0x02
-
-#define ADC_GET_ID          0x10
+#define MRAM_READ           0x03
 
 #define ADS_MAN_CH0         0xC000
 #define ADS_MAN_CH1         0xC400
@@ -55,18 +54,13 @@ typedef enum
 
 #define HIST_MAX            15
 #define HIST_LEN            64
-
 #define CMD_BUF_LEN         64
 #define RX_RING_SIZE        256
 
 #define UART_TIMEOUT_MS     100U
-#define SPI_TIMEOUT_SHORT   20U
+#define SPI_TIMEOUT_SHORT   10U
 #define SPI_TIMEOUT_LONG    100U
 #define ADC_TIMEOUT_MS      20U
-
-#define ADC_RESET_DELAY_MS  5U
-#define ADC_VREF            3.3f
-#define ADC_FULL_SCALE      4095.0f
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -139,9 +133,6 @@ void UART_Print(const char *s);
 void UART_Printf(const char *fmt, ...);
 void Report_HAL_Status(const char *tag, HAL_StatusTypeDef st);
 
-void SPI_AbortAndRecover(void);
-void ADC_ResetPulse(void);
-
 HAL_StatusTypeDef MRAM_ReadID(uint8_t *id_buf);
 HAL_StatusTypeDef ADC_ReadID(uint8_t *id_buf);
 HAL_StatusTypeDef MRAM_ReadData(uint32_t addr, uint8_t *pData, uint16_t size);
@@ -198,25 +189,6 @@ void Report_HAL_Status(const char *tag, HAL_StatusTypeDef st)
     }
 
     UART_Printf("%s -> %s\r\n", tag, name);
-}
-
-void SPI_AbortAndRecover(void)
-{
-    (void)HAL_SPI_Abort(&hspi1);
-
-    __HAL_SPI_DISABLE(&hspi1);
-    __HAL_SPI_ENABLE(&hspi1);
-
-    MRAM_CS_Deselect();
-    ADC_CS_Deselect();
-}
-
-void ADC_ResetPulse(void)
-{
-    HAL_GPIO_WritePin(ADC_reset_GPIO_Port, ADC_reset_Pin, GPIO_PIN_RESET);
-    HAL_Delay(ADC_RESET_DELAY_MS);
-    HAL_GPIO_WritePin(ADC_reset_GPIO_Port, ADC_reset_Pin, GPIO_PIN_SET);
-    HAL_Delay(ADC_RESET_DELAY_MS);
 }
 
 void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
@@ -343,50 +315,42 @@ void Refresh_Line(void)
 
 HAL_StatusTypeDef MRAM_ReadID(uint8_t *id_buf)
 {
-    uint8_t tx[4] = {MRAM_RDID, 0x00, 0x00, 0x00};
-    uint8_t rx[4] = {0};
+    uint8_t cmd = MRAM_RDID;
+
+    id_buf[0] = 0;
+    id_buf[1] = 0;
+    id_buf[2] = 0;
 
     ADC_CS_Deselect();
     MRAM_CS_Select();
 
-    HAL_StatusTypeDef st = HAL_SPI_TransmitReceive(&hspi1, tx, rx, sizeof(tx), SPI_TIMEOUT_SHORT);
-
-    MRAM_CS_Deselect();
-
-    if (st != HAL_OK)
+    HAL_StatusTypeDef st = HAL_SPI_Transmit(&hspi1, &cmd, 1, SPI_TIMEOUT_SHORT);
+    if (st == HAL_OK)
     {
-        SPI_AbortAndRecover();
-        return st;
+        st = HAL_SPI_Receive(&hspi1, id_buf, 3, SPI_TIMEOUT_SHORT);
     }
 
-    id_buf[0] = rx[1];
-    id_buf[1] = rx[2];
-    id_buf[2] = rx[3];
-
-    return HAL_OK;
+    MRAM_CS_Deselect();
+    return st;
 }
 
 HAL_StatusTypeDef ADC_ReadID(uint8_t *id_buf)
 {
-    uint8_t tx[2] = {ADC_GET_ID, 0x00};
-    uint8_t rx[2] = {0};
+    uint8_t cmd = ADC_GET_ID;
+
+    id_buf[0] = 0;
 
     MRAM_CS_Deselect();
     ADC_CS_Select();
 
-    HAL_StatusTypeDef st = HAL_SPI_TransmitReceive(&hspi1, tx, rx, sizeof(tx), SPI_TIMEOUT_SHORT);
-
-    ADC_CS_Deselect();
-
-    if (st != HAL_OK)
+    HAL_StatusTypeDef st = HAL_SPI_Transmit(&hspi1, &cmd, 1, SPI_TIMEOUT_SHORT);
+    if (st == HAL_OK)
     {
-        SPI_AbortAndRecover();
-        return st;
+        st = HAL_SPI_Receive(&hspi1, id_buf, 1, SPI_TIMEOUT_SHORT);
     }
 
-    id_buf[0] = rx[1];
-
-    return HAL_OK;
+    ADC_CS_Deselect();
+    return st;
 }
 
 HAL_StatusTypeDef MRAM_ReadData(uint32_t addr, uint8_t *pData, uint16_t size)
@@ -402,19 +366,13 @@ HAL_StatusTypeDef MRAM_ReadData(uint32_t addr, uint8_t *pData, uint16_t size)
     ADC_CS_Deselect();
     MRAM_CS_Select();
 
-    HAL_StatusTypeDef st = HAL_SPI_Transmit(&hspi1, cmd, sizeof(cmd), SPI_TIMEOUT_SHORT);
+    HAL_StatusTypeDef st = HAL_SPI_Transmit(&hspi1, cmd, 4, SPI_TIMEOUT_SHORT);
     if (st == HAL_OK)
     {
         st = HAL_SPI_Receive(&hspi1, pData, size, SPI_TIMEOUT_LONG);
     }
 
     MRAM_CS_Deselect();
-
-    if (st != HAL_OK)
-    {
-        SPI_AbortAndRecover();
-    }
-
     return st;
 }
 
@@ -551,27 +509,29 @@ void Read_STM32_All(float *out_v)
         out_v[i] = 0.0f;
     }
 
-    if (HAL_ADC_Start(&hadc1) != HAL_OK)
+    HAL_StatusTypeDef st = HAL_ADC_Start(&hadc1);
+    if (st != HAL_OK)
     {
-        Report_HAL_Status("HAL_ADC_Start", HAL_ERROR);
+        Report_HAL_Status("HAL_ADC_Start", st);
         return;
     }
 
     for (int i = 0; i < 4; i++)
     {
-        HAL_StatusTypeDef st = HAL_ADC_PollForConversion(&hadc1, ADC_TIMEOUT_MS);
+        st = HAL_ADC_PollForConversion(&hadc1, ADC_TIMEOUT_MS);
         if (st != HAL_OK)
         {
             Report_HAL_Status("HAL_ADC_PollForConversion", st);
             break;
         }
 
-        out_v[i] = ((float)HAL_ADC_GetValue(&hadc1) * ADC_VREF) / ADC_FULL_SCALE;
+        out_v[i] = ((float)HAL_ADC_GetValue(&hadc1) * 3.3f) / 4095.0f;
     }
 
-    if (HAL_ADC_Stop(&hadc1) != HAL_OK)
+    st = HAL_ADC_Stop(&hadc1);
+    if (st != HAL_OK)
     {
-        Report_HAL_Status("HAL_ADC_Stop", HAL_ERROR);
+        Report_HAL_Status("HAL_ADC_Stop", st);
     }
 }
 
@@ -602,7 +562,6 @@ void Read_ADS8694_All(float *out_v)
 
         if (st != HAL_OK)
         {
-            SPI_AbortAndRecover();
             Report_HAL_Status("ADS8694 SPI", st);
             return;
         }
@@ -703,7 +662,7 @@ void ADC_CS_Deselect(void)
 {
     HAL_GPIO_WritePin(ADC_CS_GPIO_Port, ADC_CS_Pin, GPIO_PIN_SET);
 }
-/* USER CODE END 4 */
+/* USER CODE END 0 */
 
 /**
   * @brief  The application entry point.
@@ -727,8 +686,6 @@ int main(void)
   /* USER CODE BEGIN 2 */
   HAL_GPIO_WritePin(MRAM_CS_GPIO_Port, MRAM_CS_Pin, GPIO_PIN_SET);
   HAL_GPIO_WritePin(ADC_CS_GPIO_Port, ADC_CS_Pin, GPIO_PIN_SET);
-  ADC_ResetPulse();
-
   HAL_UART_Receive_IT(&huart1, &rx_temp, 1);
 
   UART_Print("\r\n========================================\r\n");
